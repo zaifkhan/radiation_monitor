@@ -4,7 +4,7 @@ A Home Assistant custom component that shows the ambient gamma dose rate (nSv/h)
 
 ## What changed in 2.0.0, and why
 
-Since August 2026 the JRC REMap (EURDEP) map only answers with `HTTP status 401`: it now needs a captcha-bound token, and JRC says the service is not open to third parties ([#3](https://github.com/zaifkhan/radiation_monitor/issues/3), [#4](https://github.com/zaifkhan/radiation_monitor/issues/4)). Version 2 therefore reads each country's own monitoring network.
+Since August 2026 the JRC REMap (EURDEP) map only answers with `HTTP status 401`: it now needs a captcha-bound token, and JRC says the service is not open to third parties. Version 2 therefore reads each country's own monitoring network.
 
 - Setup: pick a country, then a station from a live list (no more typing codes).
 - Existing stations show a repair notice. Remove them and add them again; the national station codes differ from JRC's.
