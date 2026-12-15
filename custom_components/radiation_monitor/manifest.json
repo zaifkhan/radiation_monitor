@@ -5,8 +5,10 @@
   "config_flow": true,
   "dependencies": [],
   "documentation": "https://github.com/zaifkhan/radiation_monitor",
+  "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/zaifkhan/radiation_monitor/issues",
+  "loggers": ["custom_components.radiation_monitor"],
   "requirements": [],
-  "version": "1.2.0"
+  "version": "2.0.0"
 }

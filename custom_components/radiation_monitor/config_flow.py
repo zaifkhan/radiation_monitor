@@ -1,163 +1,164 @@
-"""Config flow for Radiation Monitor integration."""
+"""Config flow for Radiation Monitor: pick a country, then a station."""
+from __future__ import annotations
+
 import logging
+from typing import Any
+
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import aiohttp_client
-
-from .const import (
-    API_BASE_URL,
-    DOMAIN,
-    CONF_STATION_CODE,
-    CONF_STATION_NAME,
-    CONF_SCAN_INTERVAL,
-    DEFAULT_SCAN_INTERVAL
+from homeassistant.core import callback
+from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
 )
 
+from .api import SourceError, get_country_source
+from .const import (
+    CONF_COUNTRY,
+    CONF_SCAN_INTERVAL,
+    CONF_STATION_ID,
+    CONF_STATION_NAME,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    LIST_MAX_AGE,
+    MAX_SCAN_INTERVAL,
+    MIN_SCAN_INTERVAL,
+)
+from .providers import COUNTRY_NAMES
+from .providers.base import Reading, is_recent
+
 _LOGGER = logging.getLogger(__name__)
+
+SCAN_INTERVAL_VALIDATOR = vol.All(
+    vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL)
+)
+
 
 class RadiationMonitorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Radiation Monitor."""
 
-    VERSION = 1
-    CONNECTION_CLASS = config_entries.CONN_CLASS_CLOUD_POLL
+    VERSION = 2
 
-    async def async_step_user(self, user_input=None):
-        """Handle the initial step."""
-        errors = {}
+    def __init__(self) -> None:
+        self._country: str | None = None
+        self._stations: dict[str, Reading] = {}
 
+    async def async_step_user(self, user_input: dict[str, Any] | None = None):
+        """Step 1: choose a country."""
         if user_input is not None:
-            station_code = user_input[CONF_STATION_CODE]
-            station_name = user_input[CONF_STATION_NAME]
-            
-            # Check if this station code is already configured
-            await self.async_set_unique_id(station_code)
-            self._abort_if_unique_id_configured()
-            
-            # Try to validate the station code by making a test request
-            try:
-                valid = await self._test_station_code(station_code)
-                if valid:
-                    return self.async_create_entry(
-                        title=station_name,
-                        data={
-                            CONF_STATION_CODE: station_code,
-                            CONF_STATION_NAME: station_name,
-                            CONF_SCAN_INTERVAL: user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
-                        },
-                    )
-                else:
-                    errors["base"] = "invalid_station_code"
-            except Exception:
-                errors["base"] = "cannot_connect"
+            self._country = user_input[CONF_COUNTRY]
+            return await self.async_step_station()
 
-        # Show form for user input
+        options = [
+            SelectOptionDict(value=code, label=name)
+            for code, name in sorted(COUNTRY_NAMES.items(), key=lambda item: item[1])
+        ]
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_STATION_CODE): str,
-                    vol.Required(CONF_STATION_NAME): str,
-                    vol.Optional(CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL): int,
+                    vol.Required(CONF_COUNTRY): SelectSelector(
+                        SelectSelectorConfig(options=options, mode=SelectSelectorMode.DROPDOWN)
+                    )
+                }
+            ),
+        )
+
+    async def async_step_station(self, user_input: dict[str, Any] | None = None):
+        """Step 2: choose a station from the country's live list."""
+        assert self._country is not None
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            station_id = str(user_input[CONF_STATION_ID]).strip()
+            reading = self._stations.get(station_id)
+            if reading is None:
+                errors["base"] = "invalid_station"
+            else:
+                await self.async_set_unique_id(f"{self._country}_{station_id}")
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(
+                    title=f"{reading.name} ({COUNTRY_NAMES[self._country]})",
+                    data={
+                        CONF_COUNTRY: self._country,
+                        CONF_STATION_ID: station_id,
+                        CONF_STATION_NAME: reading.name,
+                    },
+                    options={CONF_SCAN_INTERVAL: user_input[CONF_SCAN_INTERVAL]},
+                )
+
+        if not self._stations:
+            try:
+                readings = await get_country_source(self.hass, self._country).async_get(
+                    all_stations=True
+                )
+            except SourceError as err:
+                _LOGGER.warning("Radiation Monitor: cannot load stations for %s: %s", self._country, err)
+                return self.async_abort(
+                    reason="cannot_connect",
+                    description_placeholders={"country": COUNTRY_NAMES[self._country]},
+                )
+            # Hide stations that report nothing or only old readings.
+            self._stations = {
+                sid: r for sid, r in readings.items() if is_recent(r, LIST_MAX_AGE)
+            }
+            if not self._stations:
+                return self.async_abort(
+                    reason="no_stations",
+                    description_placeholders={"country": COUNTRY_NAMES[self._country]},
+                )
+
+        options = [
+            SelectOptionDict(value=sid, label=f"{r.name} · {r.value:.0f} nSv/h")
+            for sid, r in sorted(self._stations.items(), key=lambda item: item[1].name.casefold())
+        ]
+        return self.async_show_form(
+            step_id="station",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_STATION_ID): SelectSelector(
+                        SelectSelectorConfig(options=options, mode=SelectSelectorMode.DROPDOWN)
+                    ),
+                    vol.Required(
+                        CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL
+                    ): SCAN_INTERVAL_VALIDATOR,
                 }
             ),
             errors=errors,
             description_placeholders={
-                "url": "https://remap.jrc.ec.europa.eu/Advanced.aspx"
+                "country": COUNTRY_NAMES[self._country],
+                "count": str(len(self._stations)),
             },
         )
-    
-    async def _test_station_code(self, station_code):
-        """Test if the station code is valid by making an API call."""
-        from datetime import datetime, timedelta, timezone
-        import random
-
-        # Get current time and 1 hour ago in UTC
-        now_utc = datetime.now(timezone.utc)
-        start_utc = now_utc - timedelta(hours=1)
-
-        # Format timestamps for API call
-        now_utc_str = now_utc.strftime("%Y%m%d%H%M%S")
-        start_utc_str = start_utc.strftime("%Y%m%d%H%M%S")
-
-        # Build URL
-        url = f"{API_BASE_URL}/timeseries/{start_utc_str}/{now_utc_str}?codes={station_code}"
-        
-        # Generate a random stamp for validation
-        stamp = random.randint(20, 999)
-        
-        # Prepare headers
-        headers = {"stamp": str(stamp)}
-        
-        # Make the request
-        session = aiohttp_client.async_get_clientsession(self.hass)
-        try:
-            async with session.get(url, headers=headers) as response:
-                if response.status != 200:
-                    _LOGGER.warning(f"API returned status {response.status} for station code {station_code}")
-                    # Let's be more permissive - some valid station codes might not always return data
-                    # Return True anyway so the user can try it
-                    return True
-                
-                try:
-                    data = await response.json()
-                    
-                    # If we got any data back, the station code is likely valid
-                    if data and len(data) > 0:
-                        # Additionally, we could verify if the data fits our expected scaling formula:
-                        # actual_value = raw_value / (1001 - stamp)
-                        # But we'll be permissive here to allow for API changes
-                        return True
-                    
-                    # Even if we got an empty array, it might be a valid station with temporarily no data
-                    # Let's be permissive and allow it
-                    _LOGGER.warning(f"No data returned for station code {station_code}, but allowing configuration")
-                    return True
-                    
-                except Exception as json_err:
-                    _LOGGER.warning(f"Error parsing response for station code {station_code}: {json_err}")
-                    # It could be a temporary API issue, let the user try the code anyway
-                    return True
-                    
-            return True
-        except Exception as ex:
-            _LOGGER.warning(f"Exception when testing station code {station_code}: {ex}")
-            # Even in case of connection errors, allow the user to try the code
-            # They can always remove the integration if it doesn't work
-            return True
 
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
-        """Get the options flow for this handler."""
         return RadiationMonitorOptionsFlow(config_entry)
 
 
 class RadiationMonitorOptionsFlow(config_entries.OptionsFlow):
-    """Handle options for the Radiation Monitor integration."""
+    """Adjust the update interval (the entry reloads automatically)."""
 
-    def __init__(self, config_entry):
-        """Initialize options flow."""
-        # Store entry_id instead of the full config_entry to avoid deprecation warning
-        self.entry_id = config_entry.entry_id
+    def __init__(self, config_entry) -> None:
+        # Stored by id: assigning self.config_entry is deprecated in recent HA.
+        self._entry_id = config_entry.entry_id
 
-    async def async_step_init(self, user_input=None):
-        """Manage the options."""
+    async def async_step_init(self, user_input: dict[str, Any] | None = None):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        # Get config entry using the stored entry_id
-        config_entry = self.hass.config_entries.async_get_entry(self.entry_id)
-        
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        current = entry.options.get(
+            CONF_SCAN_INTERVAL, entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+        )
+        current = max(int(current), MIN_SCAN_INTERVAL)
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_SCAN_INTERVAL,
-                        default=config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
-                    ): int,
-                }
+                {vol.Required(CONF_SCAN_INTERVAL, default=current): SCAN_INTERVAL_VALIDATOR}
             ),
         )

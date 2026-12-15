@@ -1,81 +1,89 @@
 # Radiation Monitor
 
-This custom component for Home Assistant allows you to monitor radiation levels from radiation monitoring stations across Europe using the REMAP JRC network.
+A Home Assistant custom component that shows the ambient gamma dose rate (nSv/h) from official national radiation monitoring networks in Europe.
 
-## Features
+## What changed in 2.0.0, and why
 
-- Easy setup through config flow UI
-- Automatic data retrieval and calculation of accurate radiation values
-- Configurable update intervals
-- Support for multiple stations
+Since August 2026 the JRC REMap (EURDEP) map only answers with `HTTP status 401`: it now needs a captcha-bound token, and JRC says the service is not open to third parties ([#3](https://github.com/zaifkhan/radiation_monitor/issues/3), [#4](https://github.com/zaifkhan/radiation_monitor/issues/4)). Version 2 therefore reads each country's own monitoring network.
+
+- Setup: pick a country, then a station from a live list (no more typing codes).
+- Existing stations show a repair notice. Remove them and add them again; the national station codes differ from JRC's.
+- Minimum update interval is now 30 minutes; the invalid `radiation` device class is gone.
+
+Full details are in the [CHANGELOG](CHANGELOG.md).
+
+## Supported countries
+
+| Country | Source | Update | Time of reading |
+|---|---|---|---|
+| Austria | BMLUK Strahlenfrühwarnsystem | hourly | yes |
+| Belgium | FANC/AFCN TELERAD | hourly | yes |
+| Czech Republic | SÚJB radiation monitoring network | hourly | yes |
+| Estonia | Estonian Environment Agency (ohuseire.ee) | hourly | yes |
+| Finland | STUK via FMI open data (CC BY 4.0) | 10 min | yes |
+| France | ASNR Téléray | 10 min | yes |
+| Germany | BfS ODL (dl-de/by-2-0) | hourly | yes |
+| Hungary | BM OKF background radiation network | 10 min | yes (zone assumed UTC) |
+| Poland | PAA early warning network | hourly | yes |
+| Portugal | APA RADNET (may not be reachable from outside Portugal) | hourly | yes |
+| Slovakia | SHMÚ | hourly | not published |
+| Spain | CSN REA network | 10 min | not published |
+| Sweden | SSM gamma stations | hourly | yes |
+
+Other EU countries publish live data only through EURDEP, or their national sites could not be reached.
+
+> **Note:** some providers may only answer requests from inside their own country. If setup keeps showing "no answer from …" after a few attempts, the source is probably not reachable from your network; a single timeout can also just be a slow server, so try again first. This has been seen with Portugal, and Latvia, Slovenia and Greece are left out for the same reason.
 
 ## Installation
 
-### HACS Installation (Recommended)
+### HACS
+1. HACS → Integrations → ⋮ → Custom repositories
+2. Add `https://github.com/zaifkhan/radiation_monitor` as an Integration
+3. Install **Radiation Monitor** and restart Home Assistant
 
-1. Make sure you have [HACS](https://hacs.xyz/) installed
-2. Go to HACS → Integrations → Click the three dots in the upper right corner → Custom repositories
-3. Add this repository URL: `https://github.com/zaifkhan/radiation_monitor`
-4. Select "Integration" as the category
-5. Click "Add"
-6. Search for "Radiation Monitor" in the HACS Integrations store
-7. Click Install
-
-### Manual Installation
-
-1. Download the latest release
-2. Unpack the release and copy the `custom_components/radiation_monitor` directory into your Home Assistant `custom_components` directory
-3. Restart Home Assistant
+### Manual
+Copy `custom_components/radiation_monitor` into your Home Assistant `custom_components` folder and restart.
 
 ## Configuration
 
-1. Go to Settings → Devices & Services
-2. Click "Add Integration" and search for "Radiation Monitor"
-3. Follow the configuration steps:
-   - Visit [REMAP JRC Advanced Map](https://remap.jrc.ec.europa.eu/Advanced.aspx) to find your local station
-   - Enter the station code (e.g., EE20395 for Tallinn, Estonia)
-   - Provide a name for the station (e.g., "Radiation Tallinn")
-   - Set your preferred update interval (please use sensible values, recommended 60 minutes)
+Settings → Devices & services → Add integration → **Radiation Monitor**:
 
-## Finding Your Station Code
+1. Choose a country.
+2. Choose a station from the list. Only stations that reported in the last 24 hours are listed, with their latest value.
+3. Set the update interval (default 3600 s, minimum 1800 s).
 
-1. Visit [REMAP JRC Advanced Map](https://remap.jrc.ec.europa.eu/Advanced.aspx)
-2. Navigate to your location on the map
-3. Click on the nearest station marker
-4. Note the station code (usually a country code followed by numbers, e.g., EE20395)
+The interval can be changed later under the entry's **Configure** button.
 
-## Technical Details
+## Sensor
 
-This integration uses the REMAP JRC API to fetch radiation data and applies a mathematical formula to calculate the actual radiation values in nSv/h. The integration randomizes the stamp parameter to ensure stability and reliability of the data retrieval process.
+- State: dose rate in nSv/h (state class `measurement`, so history and long-term statistics work).
+- Attributes: `country`, `station_id`, `measured_at` (UTC, empty where the source gives no time), `status` (`online`, `stale`, `unreachable`, `offline`, `no_data`), `is_stale`, `latitude`, `longitude`, and the data `attribution`.
+- A reading older than 3 hours is flagged `stale`. If the source is down, the last value is kept and flagged; with no previous value the sensor becomes unavailable.
+- Service `radiation_monitor.update_radiation_data` refreshes the selected sensors. It also respects the 30-minute limit: within 30 minutes of the last call it returns the cached value.
 
-The formula used to calculate the actual radiation value is:
+Each country's source is contacted at most once every 30 minutes, however many stations, reloads, retries or service calls there are. Stations in the same country share that call (Portugal's call covers one request per configured station). A request that gets no answer is tried once more after 3 s. Cookies set by the sources are discarded.
+
+## Data sources and terms
+
+The data belongs to the national authorities listed above; each sensor carries their attribution.
+
+- Germany (BfS) and Finland (FMI/STUK) publish under open licences that require attribution.
+- The other sources are the public data files behind each authority's own map website. They publish no API terms, may change without notice, and may stop working.
+- This project is not affiliated with or endorsed by any of these authorities or by the European Commission.
+- **Do not rely on these values for emergency decisions.** Follow your national authority's official channels.
+
+**Disclaimer:** this component is provided as is. The author gives no guarantee that the data is accurate, complete, current or available, and accepts no liability for any use of it.
+
+If you represent one of these data providers and would like your data removed, please [open a GitHub issue](https://github.com/zaifkhan/radiation_monitor/issues) and it will be taken out.
+
+## Development
+
 ```
-actual_value = raw_value / (1001 - stamp)
+pip install pytest-homeassistant-custom-component
+pytest tests/test_providers.py   # parsers, no Home Assistant needed
+pytest tests/ha                  # config flow, sensor, repair issue
 ```
-
-Where:
-- `raw_value` is the value returned by the API
-- `stamp` is a random number between 20 and 999 generated when the integration is set up
-- The division factor `(1001 - stamp)` is calculated automatically
-
-## Troubleshooting
-
-If you encounter any issues:
-
-1. Check that your station code is correct
-2. Verify your Home Assistant can access the internet
-3. Check the logs for any error messages
-4. Try increasing the update interval if you experience API timeouts
-
-## Credits
-
-- Data source: REMAP JRC network
-- This integration is not affiliated with or endorsed by the European Commission's Joint Research Centre
 
 ## License
 
 [MIT License](LICENSE)
-
-## Contributing
-
-Contributions are welcome! Feel free to submit pull requests or suggest features/improvements.

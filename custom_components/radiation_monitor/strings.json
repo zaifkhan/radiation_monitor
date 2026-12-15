@@ -2,32 +2,57 @@
   "config": {
     "step": {
       "user": {
-        "title": "Radiation Monitor Setup",
-        "description": "Set up a radiation monitoring station from the REMAP JRC network.\n\nVisit {url} to find your local station code.",
+        "title": "Choose a country",
+        "description": "Radiation Monitor reads ambient gamma dose rates from national monitoring networks.",
         "data": {
-          "station_code": "Station Code (e.g., EE20395)",
-          "station_name": "Station Name (e.g., Radiation Tallinn)",
-          "scan_interval": "Update interval in seconds (minimum 300)"
+          "country": "Country"
+        }
+      },
+      "station": {
+        "title": "Choose a station in {country}",
+        "description": "{count} stations are currently reporting. The value shown is the latest reading.",
+        "data": {
+          "station_id": "Station",
+          "scan_interval": "Update interval in seconds (minimum 1800)"
         }
       }
     },
     "error": {
-      "cannot_connect": "Failed to connect to the API. Please check your internet connection and try again.",
-      "invalid_station_code": "Station code appears to be invalid. Please check the code and try again."
+      "invalid_station": "That station is not in the list. Please choose again."
     },
     "abort": {
-      "already_configured": "This station is already configured"
+      "already_configured": "This station is already configured.",
+      "cannot_connect": "Could not load the station list for {country}. The source may be down; try again later.",
+      "no_stations": "No station in {country} is reporting at the moment. Try again later."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Radiation Monitor Options",
-        "description": "Adjust the update interval for radiation data",
+        "title": "Radiation Monitor options",
         "data": {
-          "scan_interval": "Update interval in seconds (minimum 300)"
+          "scan_interval": "Update interval in seconds (minimum 1800)"
         }
       }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "dose_rate": {
+        "name": "Dose rate"
+      }
+    }
+  },
+  "issues": {
+    "legacy_jrc_entry": {
+      "title": "Re-add radiation station {title}",
+      "description": "The station \"{title}\" (JRC code {code}) used the JRC REMap service, which no longer allows third-party access. Version 2 reads data directly from national monitoring networks, which use different station codes.\n\nRemove this entry under Settings > Devices & services > Radiation Monitor, then add the station again by choosing its country and station."
+    }
+  },
+  "services": {
+    "update_radiation_data": {
+      "name": "Update radiation data",
+      "description": "Update the selected radiation sensors. A source is contacted at most once every 30 minutes; sooner than that, the cached reading is used."
     }
   }
 }

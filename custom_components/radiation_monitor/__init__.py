@@ -1,345 +1,206 @@
-"""The Radiation Monitor integration."""
-import asyncio
-import json
-import logging
-from datetime import datetime, timedelta, timezone
-import random
+"""The Radiation Monitor integration.
 
-import aiohttp
-import voluptuous as vol
+Reads ambient gamma dose rates from national radiation monitoring networks.
+Version 2 replaced the JRC REMap source, which now requires a captcha-bound
+token and is not open to third parties.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
-import homeassistant.helpers.config_validation as cv
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .api import SourceError, get_country_source
 from .const import (
-    API_BASE_URL,
-    CONF_STATION_CODE,
-    CONF_STATION_NAME,
+    CONF_COUNTRY,
     CONF_SCAN_INTERVAL,
+    CONF_STATION_CODE,
+    CONF_STATION_ID,
+    CONF_STATION_NAME,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    ISSUE_LEGACY_ENTRY,
+    MIN_SCAN_INTERVAL,
     PLATFORMS,
-    STALE_AFTER_SECONDS,
+    STALE_AFTER,
 )
+from .providers.base import utcnow
 
 _LOGGER = logging.getLogger(__name__)
 
-async def async_setup(hass: HomeAssistant, config: dict):
-    """Set up the Radiation Monitor component."""
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up the integration (services are registered once, for its lifetime)."""
     hass.data.setdefault(DOMAIN, {})
-    
-    # Set up services
     from .services import async_setup_services
+
     await async_setup_services(hass)
-    
     return True
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
-    """Set up Radiation Monitor from a config entry."""
-    station_code = entry.data[CONF_STATION_CODE]
-    station_name = entry.data[CONF_STATION_NAME]
-    scan_interval = entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-    
-    # Generate a random stamp between 20 and 999 when setting up the integration
-    # This will be used throughout the life of the integration
-    stamp = random.randint(20, 999)
-    
-    # Calculate the divisor based on our refined formula: divisor = 1001 - stamp
-    divisor = 1001 - stamp
-    
-    coordinator = RadiationUpdateCoordinator(
-        hass,
-        station_code=station_code,
-        station_name=station_name,
-        scan_interval=scan_interval,
-        stamp=stamp,
-        divisor=divisor,
-    )
-    
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Version 1 entries point at the retired JRC source and cannot be converted.
+
+    Station codes differ between JRC and the national networks, so we raise a
+    repair issue asking the user to remove the entry and add the station again.
+    """
+    if entry.version == 1:
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            f"{ISSUE_LEGACY_ENTRY}_{entry.entry_id}",
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key=ISSUE_LEGACY_ENTRY,
+            translation_placeholders={
+                "title": entry.title,
+                "code": str(entry.data.get(CONF_STATION_CODE, "?")).strip(),
+            },
+        )
+        _LOGGER.error(
+            "Radiation Monitor: '%s' uses the retired JRC REMap source. Remove it and "
+            "add the station again from its national network",
+            entry.title,
+        )
+        return False
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up one station from a config entry."""
+    coordinator = RadiationUpdateCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
-    
-    if not coordinator.last_update_success:
-        raise ConfigEntryNotReady
-    
-    hass.data[DOMAIN][entry.entry_id] = coordinator
-    
-    # Use the new async_forward_entry_setups method instead of async_forward_entry_setup
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    
+    entry.async_on_unload(entry.add_update_listener(_async_reload_on_options_change))
     return True
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
+
+async def _async_reload_on_options_change(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    # Use the new unload_platforms method instead of async_forward_entry_unload
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-        
-        # If there are no more entries, unload services
-        if not hass.data[DOMAIN]:
-            from .services import async_unload_services
-            await async_unload_services(hass)
-    
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
+        if coordinator is not None:
+            coordinator.source.wanted.discard(coordinator.station_id)
     return unload_ok
 
-class RadiationUpdateCoordinator(DataUpdateCoordinator):
-    """Class to manage fetching radiation data."""
 
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        station_code: str,
-        station_name: str,
-        scan_interval: int,
-        stamp: int,
-        divisor: float,
-    ):
-        """Initialize."""
-        self.station_code = station_code
-        self.station_name = station_name
-        self.stamp = stamp
-        self.divisor = divisor
-        # Last outcome of a poll, used so we only log a problem once per
-        # state change instead of on every scan interval.
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clear the legacy-entry repair issue when the user removes the old entry."""
+    ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_LEGACY_ENTRY}_{entry.entry_id}")
+
+
+def _scan_interval(entry: ConfigEntry) -> int:
+    value = entry.options.get(
+        CONF_SCAN_INTERVAL, entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+    )
+    try:
+        return max(int(value), MIN_SCAN_INTERVAL)
+    except (TypeError, ValueError):
+        return DEFAULT_SCAN_INTERVAL
+
+
+class RadiationUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Polls one station's national network."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.entry = entry
+        self.country: str = entry.data[CONF_COUNTRY]
+        self.station_id: str = str(entry.data[CONF_STATION_ID]).strip()
+        self.station_name: str = entry.data.get(CONF_STATION_NAME, self.station_id)
+        self.source = get_country_source(hass, self.country)
+        self.source.wanted.add(self.station_id)
         self._last_status: str | None = None
-
         super().__init__(
             hass,
             _LOGGER,
-            name=f"Radiation {station_name}",
-            update_interval=timedelta(seconds=scan_interval),
+            name=f"Radiation {self.country} {self.station_name}",
+            update_interval=timedelta(seconds=_scan_interval(entry)),
         )
-    
-    def _record_status(self, status: str, message: str, level: int) -> None:
-        """Record the outcome of a poll and log it, only on state change.
 
-        A transition into a problem state (or between problem states) is logged
-        at the requested level; while the same condition persists it drops to
-        DEBUG so we don't spam the log. A return to "ok" emits a single INFO
-        recovery line.
-        """
-        if status == "ok":
-            if self._last_status not in (None, "ok"):
-                _LOGGER.info(
-                    "Radiation Monitor: station %s (%s) recovered — fresh data received again",
-                    self.station_name,
-                    self.station_code,
-                )
-            else:
-                _LOGGER.debug(message)
-        elif status == self._last_status:
-            # Same problem as last time: keep it at DEBUG.
-            _LOGGER.debug(message)
-        else:
+    @property
+    def attribution(self) -> str:
+        return self.source.provider.attribution
+
+    def _log_status(self, status: str, message: str, level: int) -> None:
+        """Log on state change only; repeats drop to DEBUG."""
+        if status == "online":
+            if self._last_status not in (None, "online"):
+                _LOGGER.info("Radiation Monitor: %s recovered", self.station_name)
+        elif status != self._last_status:
             _LOGGER.log(level, message)
+        else:
+            _LOGGER.debug(message)
         self._last_status = status
 
-    def _fail(self, status: str, message: str, level: int):
-        """Handle a failed poll: log on state change, then degrade or raise.
-
-        If a last-known value exists we keep returning it (flagged with the
-        failure status and ``is_stale``) so the entity doesn't flap. With no
-        usable cache we raise ``UpdateFailed`` so HA marks the entity
-        unavailable and the outage is visible in the UI as well as the log.
-        """
-        self._record_status(status, message, level)
-        if self.data:
-            degraded = dict(self.data)
-            degraded["status"] = status
-            degraded["is_stale"] = True
-            return degraded
+    def _degrade(self, status: str, message: str, level: int) -> dict[str, Any]:
+        """Keep the last value (flagged) if we have one, otherwise mark unavailable."""
+        self._log_status(status, message, level)
+        if self.data and self.data.get("value") is not None:
+            return {**self.data, "status": status, "is_stale": True}
         raise UpdateFailed(message)
 
-    def _parse_reading_datetime(self, value):
-        """Best-effort parse of an API reading timestamp to an aware UTC datetime.
-
-        Returns None if the value is missing or unparseable so the caller can
-        skip the staleness check rather than crash.
-        """
-        if not isinstance(value, str) or not value.strip():
-            return None
-        text = value.strip()
-        # Try ISO 8601 first (accepting a trailing "Z").
+    async def _async_update_data(self) -> dict[str, Any]:
         try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-        except ValueError:
-            pass
-        # Fall back to the compact API timestamp format (assumed UTC).
-        try:
-            return datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-        except ValueError:
-            return None
+            readings = await self.source.async_get()
+        except SourceError as err:
+            return self._degrade(
+                "unreachable",
+                f"Radiation Monitor: {self.source.provider.country_name} source unavailable "
+                f"for {self.station_name}: {err}",
+                logging.WARNING,
+            )
 
-    async def _async_update_data(self):
-        """Fetch data from API endpoint."""
-        session = async_get_clientsession(self.hass)
+        reading = readings.get(self.station_id)
+        if reading is None:
+            return self._degrade(
+                "offline",
+                f"Radiation Monitor: station {self.station_name} ({self.station_id}) is not "
+                f"in the {self.source.provider.country_name} feed",
+                logging.WARNING,
+            )
+        if reading.value is None:
+            return self._degrade(
+                "no_data",
+                f"Radiation Monitor: station {self.station_name} ({self.station_id}) has no value",
+                logging.WARNING,
+            )
 
-        # Get current time and 72 hours ago in UTC (3 day window)
-        now_utc = datetime.now(timezone.utc)
-        start_utc = now_utc - timedelta(hours=72)
+        status = "online"
+        is_stale = False
+        if reading.measured_at is not None and utcnow() - reading.measured_at > STALE_AFTER:
+            status, is_stale = "stale", True
+            self._log_status(
+                status,
+                f"Radiation Monitor: newest reading for {self.station_name} is from "
+                f"{reading.measured_at.isoformat()}, treating as stale",
+                logging.WARNING,
+            )
+        else:
+            self._log_status(status, "", logging.DEBUG)
 
-        # Format timestamps for API call (format must stay %Y%m%d%H%M%S)
-        now_utc_str = now_utc.strftime("%Y%m%d%H%M%S")
-        start_utc_str = start_utc.strftime("%Y%m%d%H%M%S")
-
-        # Build URL from the single-source base URL in const.py
-        url = f"{API_BASE_URL}/timeseries/{start_utc_str}/{now_utc_str}?codes={self.station_code}"
-
-        # Prepare headers with our stamp
-        headers = {"stamp": str(self.stamp)}
-
-        max_retries = 3
-        last_client_error = None
-
-        for attempt in range(1, max_retries + 1):
-            try:
-                # HA owns the shared session's lifecycle — do not use `async with`.
-                async with session.get(
-                    url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)
-                ) as response:
-                    response_text = await response.text()
-                    _LOGGER.debug(
-                        "Raw response text (first 500 chars): %s", response_text[:500]
-                    )
-
-                    # HTTP error from the API
-                    if response.status != 200:
-                        return self._fail(
-                            "http_error",
-                            "Radiation Monitor: station %s (%s) returned HTTP status %s"
-                            % (self.station_name, self.station_code, response.status),
-                            logging.WARNING,
-                        )
-
-                    # Parse the response as JSON (with a Latin-1 fallback)
-                    try:
-                        data = json.loads(response_text)
-                    except json.JSONDecodeError:
-                        _LOGGER.debug("Trying alternative encoding for JSON parsing")
-                        try:
-                            data = json.loads(
-                                response_text.encode("utf-8").decode("latin-1")
-                            )
-                        except Exception as enc_err:
-                            return self._fail(
-                                "bad_data",
-                                "Radiation Monitor: station %s (%s) sent an unparseable "
-                                "payload: %s"
-                                % (self.station_name, self.station_code, enc_err),
-                                logging.ERROR,
-                            )
-
-                    # Empty response / station not in payload → offline
-                    if not data:
-                        return self._fail(
-                            "offline",
-                            "Radiation Monitor: station %s (%s) returned no data — "
-                            "treating as offline / not reporting"
-                            % (self.station_name, self.station_code),
-                            logging.WARNING,
-                        )
-
-                    if len(data) >= 2:
-                        _LOGGER.debug("Received data: %s", data[:2])
-                    else:
-                        _LOGGER.debug("Received data: %s", data)
-
-                    # Extract the newest reading
-                    last_entry = data[-1]
-                    try:
-                        last_value = last_entry["value"]
-                    except (KeyError, TypeError) as key_err:
-                        return self._fail(
-                            "bad_data",
-                            "Radiation Monitor: station %s (%s) sent malformed data, "
-                            "missing 'value': %s"
-                            % (self.station_name, self.station_code, key_err),
-                            logging.ERROR,
-                        )
-
-                    scaled_value = round(last_value / self.divisor, 3)
-                    timestamp = last_entry.get("date", now_utc.isoformat())
-
-                    # Freshness / staleness check
-                    reading_dt = self._parse_reading_datetime(last_entry.get("date"))
-                    if reading_dt is None:
-                        _LOGGER.debug(
-                            "Radiation Monitor: station %s (%s) has missing/unparseable "
-                            "reading date %r — skipping staleness check",
-                            self.station_name,
-                            self.station_code,
-                            last_entry.get("date"),
-                        )
-                    elif (now_utc - reading_dt).total_seconds() > STALE_AFTER_SECONDS:
-                        # Degraded: keep the last-known value but flag it as stale.
-                        self._record_status(
-                            "stale",
-                            "Radiation Monitor: station %s (%s) newest reading is older "
-                            "than %s s — treating as stale"
-                            % (
-                                self.station_name,
-                                self.station_code,
-                                STALE_AFTER_SECONDS,
-                            ),
-                            logging.WARNING,
-                        )
-                        return {
-                            "value": scaled_value,
-                            "raw_value": last_value,
-                            "timestamp": timestamp,
-                            "station_code": self.station_code,
-                            "returned_code": last_entry.get("code", "unknown"),
-                            "stamp": self.stamp,
-                            "divisor": self.divisor,
-                            "status": "stale",
-                            "is_stale": True,
-                        }
-
-                    # Fresh, valid data — success (also logs recovery if needed)
-                    self._record_status(
-                        "ok",
-                        "Radiation Monitor: station %s (%s) updated successfully"
-                        % (self.station_name, self.station_code),
-                        logging.DEBUG,
-                    )
-                    return {
-                        "value": scaled_value,
-                        "raw_value": last_value,
-                        "timestamp": timestamp,
-                        "station_code": self.station_code,
-                        "returned_code": last_entry.get("code", "unknown"),
-                        "stamp": self.stamp,
-                        "divisor": self.divisor,
-                        "status": "online",
-                        "is_stale": False,
-                    }
-
-            except (aiohttp.ClientError, asyncio.TimeoutError) as client_err:
-                # Network/DNS/timeout — retry, then classify as unreachable.
-                last_client_error = client_err
-                if attempt < max_retries:
-                    _LOGGER.debug(
-                        "Radiation Monitor: station %s (%s) fetch attempt %s/%s failed: "
-                        "%s — retrying",
-                        self.station_name,
-                        self.station_code,
-                        attempt,
-                        max_retries,
-                        client_err,
-                    )
-                    await asyncio.sleep(2)
-                    continue
-
-        # Retries exhausted without a successful response → unreachable
-        return self._fail(
-            "unreachable",
-            "Radiation Monitor: station %s (%s) unreachable after %s attempts: %s"
-            % (self.station_name, self.station_code, max_retries, last_client_error),
-            logging.ERROR,
-        )
+        return {
+            "value": round(reading.value, 1),
+            "measured_at": reading.measured_at.isoformat() if reading.measured_at else None,
+            "latitude": reading.latitude,
+            "longitude": reading.longitude,
+            "status": status,
+            "is_stale": is_stale,
+            "extra": reading.extra,
+        }

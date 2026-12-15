@@ -1,101 +1,78 @@
-"""Sensor platform for Radiation Monitor integration."""
-from datetime import datetime
-import logging
+"""Sensor platform for Radiation Monitor."""
+from __future__ import annotations
 
-from homeassistant.components.sensor import (
-    SensorEntity,
-    SensorStateClass,
-)
-try:
-    # Try importing the radiation device class (may be available in future versions)
-    from homeassistant.components.sensor import SensorDeviceClass
-    HAS_RADIATION_DEVICE_CLASS = hasattr(SensorDeviceClass, "RADIATION")
-except (ImportError, AttributeError):
-    HAS_RADIATION_DEVICE_CLASS = False
+from typing import Any
 
+from homeassistant.components.sensor import SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from . import RadiationUpdateCoordinator
 from .const import (
-    ATTR_DIVISOR,
-    ATTR_RAW_VALUE,
-    ATTR_STAMP,
-    ATTR_STATION_CODE,
-    ATTR_TIMESTAMP,
-    CONF_STATION_NAME,
+    ATTR_COUNTRY,
+    ATTR_IS_STALE,
+    ATTR_LATITUDE,
+    ATTR_LONGITUDE,
+    ATTR_MEASURED_AT,
+    ATTR_STATION_ID,
+    ATTR_STATUS,
     DOMAIN,
 )
+from .providers import COUNTRY_NAMES
 
-_LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    """Set up Radiation Monitor sensor based on a config entry."""
-    coordinator = hass.data[DOMAIN][entry.entry_id]
-    station_name = entry.data[CONF_STATION_NAME]
-    
-    async_add_entities([RadiationSensor(coordinator, station_name)], True)
+    coordinator: RadiationUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities([RadiationSensor(coordinator)])
 
 
-class RadiationSensor(CoordinatorEntity, SensorEntity):
-    """Representation of a Radiation sensor."""
+class RadiationSensor(CoordinatorEntity[RadiationUpdateCoordinator], SensorEntity):
+    """Ambient gamma dose rate at one station, in nSv/h.
 
-    # Use a custom device class for radiation
-    _attr_device_class = "radiation" if HAS_RADIATION_DEVICE_CLASS else None
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = "nSv/h"
+    Home Assistant has no device class for radiation dose rate, so none is set;
+    the unit and state class are what drive history and long-term statistics.
+    """
+
     _attr_has_entity_name = True
-    
-    @property
-    def device_class(self):
-        """Return the device class of the sensor."""
-        # Return 'radiation' as a custom device class
-        return "radiation"
-    
-    def __init__(self, coordinator: DataUpdateCoordinator, station_name: str) -> None:
-        """Initialize the sensor."""
+    _attr_translation_key = "dose_rate"
+    _attr_native_unit_of_measurement = "nSv/h"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 0
+    _attr_icon = "mdi:radioactive"
+
+    def __init__(self, coordinator: RadiationUpdateCoordinator) -> None:
         super().__init__(coordinator)
-        self._attr_name = f"Radiation {station_name}"
-        self._attr_unique_id = f"radiation_{coordinator.station_code}"
-        
-        # Set suggested area based on the station name
-        self._attr_suggested_area = station_name
-    
+        self._attr_unique_id = f"radiation_{coordinator.country}_{coordinator.station_id}"
+        self._attr_attribution = coordinator.attribution
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"{coordinator.country}_{coordinator.station_id}")},
+            name=f"Radiation {coordinator.station_name}",
+            manufacturer=coordinator.source.provider.attribution.removeprefix("Data: "),
+            model=f"{COUNTRY_NAMES[coordinator.country]} monitoring station",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
     @property
-    def native_value(self):
-        """Return the state of the sensor."""
-        if not self.coordinator.data:
-            return None
-        return self.coordinator.data["value"]
-    
+    def native_value(self) -> float | None:
+        data = self.coordinator.data
+        return None if not data else data.get("value")
+
     @property
-    def extra_state_attributes(self):
-        """Return the state attributes of the sensor."""
-        if not self.coordinator.data:
-            return {}
-            
-        attrs = {
-            ATTR_TIMESTAMP: self.coordinator.data["timestamp"],
-            ATTR_STATION_CODE: self.coordinator.data["station_code"],
-            ATTR_RAW_VALUE: self.coordinator.data["raw_value"],
-            ATTR_STAMP: self.coordinator.data["stamp"],
-            ATTR_DIVISOR: self.coordinator.data["divisor"],
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data or {}
+        attrs: dict[str, Any] = {
+            ATTR_COUNTRY: self.coordinator.country,
+            ATTR_STATION_ID: self.coordinator.station_id,
+            ATTR_MEASURED_AT: data.get("measured_at"),
+            ATTR_STATUS: data.get("status"),
+            ATTR_IS_STALE: data.get("is_stale"),
         }
-        
-        # Add any additional attributes that might be in the data
-        for key in ["returned_code", "status", "is_stale"]:
-            if key in self.coordinator.data:
-                attrs[key] = self.coordinator.data[key]
-        
+        if data.get("latitude") is not None and data.get("longitude") is not None:
+            attrs[ATTR_LATITUDE] = data["latitude"]
+            attrs[ATTR_LONGITUDE] = data["longitude"]
         return attrs
-    
-    @property
-    def icon(self):
-        """Return the icon of the sensor."""
-        return "mdi:radioactive"
